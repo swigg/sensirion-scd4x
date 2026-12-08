@@ -31,13 +31,45 @@ this crate's version has to track.
   SCD43 driver, because an SCD40 does not implement it. `sensor_variant`
   reads the identifier from the sensor and `into_variant` converts the driver
   for a board that may be populated with more than one of them.
-- `wake_up` tolerates the sensor NACKing it. The datasheet states that the
-  SCD4x does not acknowledge that one command, so treating the NACK as a bus
-  failure would make the only way out of `Sleep` look like an error every
-  time. Any other bus error is still reported.
+- `recover` walks a sensor in an unknown state back to idle: `wake_up` on a
+  variant that can sleep, then `stop_periodic_measurement` and its 500 ms,
+  then `reinit`. A driver is created in `Idle` because that is where a sensor
+  is after power-up, but only the sensor's supply decides that — after a
+  watchdog reset or a debugger attach it may still be measuring or asleep, and
+  the typestate otherwise offers no way back from either, since the stop lives
+  on a measuring driver and the wake on a sleeping one. Only the `reinit` is
+  reported; the two before it are expected to go unanswered by a sensor that
+  was already idle. Sensirion's own integrations (ESPHome, Zephyr) open the
+  same way.
+- `wake_up` returns the driver rather than a `Result`, because there is no
+  outcome to report: the datasheet states that the SCD4x does not acknowledge
+  that one command. The previous behaviour — tolerate a NACK, report anything
+  else — assumed HALs agree on what a missing acknowledgement looks like, and
+  they do not. `embedded-hal` asks for `ErrorKind::NoAcknowledge`, but a NACK
+  arrives as `EREMOTEIO` on Linux, which `linux-embedded-hal` maps to
+  `ErrorKind::Other`; the old code would have reported a spurious failure on
+  every wake-up on a Raspberry Pi. Confirm the sensor woke the way the
+  datasheet suggests, by reading its serial number.
 - `measure_singleshot` sends the measurement command and then the separate
   read-out command the datasheet's sequence calls for, waiting the full 5 s in
   between, so a single shot is one call rather than three.
+- The same measurement is also available split in two, for the
+  battery-powered application the single shot mode exists for, where holding
+  an MCU awake for 5 s costs more than the measurement does.
+  `singleshot_measurement_start` returns as soon as the command is on the bus
+  and moves the driver into the new `SingleShot` mode (or `SingleShotRhtOnly`,
+  which finishes in 50 ms), where `measurement_duration` gives the wait and
+  only the fetch, the data ready status and the ambient pressure are
+  reachable. `singleshot_measurement_fetch` takes `&mut self`, so a fetch that
+  came too early can be retried, and `singleshot_measurement_finish` returns
+  to `Idle` without touching the bus.
+- The two settings the datasheet gives a range for are checked against it.
+  `SensorAltitude::from_metres` rejects anything above 3'000 m and the
+  `AmbientPressure` constructors anything outside 700 to 1200 hPa, both with
+  the new `OutOfRange` error. The sensor accepts an out-of-range value without
+  complaint and then compensates against it, so nothing downstream would have
+  reported the mistake. Reading either setting back off the sensor is not
+  checked, because what the sensor reports is what it is using.
 - A forced recalibration returns the correction it applied as
   `Option<i16>` ppm, decoding the datasheet's `word - 0x8000` bias. The
   `0xffff` the sensor returns when it had not been measuring beforehand is
@@ -47,6 +79,11 @@ this crate's version has to track.
   `variant()` for an identifier this crate does not know. Only bits 15 to 12
   identify the sensor; the datasheet leaves the rest unspecified and warns
   that they differ between parts, so they are neither decoded nor discarded.
+  `Variant::Scd42` is reported for the identifier Sensirion's reference driver
+  defines without a public datasheet, so that a sensor answering with it is
+  named rather than called unknown. There is deliberately no `Scd42` marker
+  type: with no datasheet there is no way to know which commands it
+  implements.
 - `SelfTest` likewise keeps its raw status word. The datasheet defines a
   verdict and no bit meanings, so a nonzero value is reportable rather than
   flattened to "failed".
@@ -60,6 +97,11 @@ this crate's version has to track.
 - CO<sub>2</sub> is carried as `u16` ppm throughout, which is what the sensor
   reports and what the datasheet specifies accuracy in; there is no
   conversion to get wrong.
+- The temperature offset is encoded and decoded with the same divisor, 2¹⁶,
+  matching Sensirion's integer arithmetic, so the two are inverses up to the
+  tick resolution. One tick is 175 °C / 2¹⁶ ≈ 2.67 m°C, which is the limit on
+  how exactly any offset round-trips through the sensor's representation; a
+  test pins it.
 - `new` takes the bus and a delay, `new_with_address` a raw 7-bit address for
   translated buses, and `release` hands the bus and delay back. The drivers
   implement `Debug` without requiring it of the bus or the delay provider,

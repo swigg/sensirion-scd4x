@@ -56,10 +56,11 @@ use embedded_hal::i2c::SevenBitAddress;
 use sensirion_core::{blocking::SensirionI2c, Error, SensirionCommand};
 
 use crate::{
-    command::Command, is_nack, AmbientPressure, AwakeMode, DeviceVariant, Idle, LowPowerPeriodic,
-    Mode, ModeChangeError, Periodic, PeriodicMode, RawMeasurement, Scd40, Scd41, Scd43, SelfTest,
-    SensorVariant, SingleShotVariant, Sleep, TemperatureOffset, DATA_READY_BITS,
-    FRC_CORRECTION_OFFSET, FRC_FAILED, I2C_ADDRESS, WAKE_UP_TIME_US,
+    command::Command, wait_micros, AmbientPressure, AwakeMode, DeviceVariant, Idle,
+    LowPowerPeriodic, Mode, ModeChangeError, Periodic, PeriodicMode, RawMeasurement, Scd40, Scd41,
+    Scd43, SelfTest, SensorAltitude, SensorVariant, SingleShot, SingleShotMode, SingleShotRhtOnly,
+    SingleShotVariant, Sleep, TemperatureOffset, DATA_READY_BITS, FRC_CORRECTION_OFFSET,
+    FRC_FAILED, I2C_ADDRESS,
 };
 
 #[cfg(feature = "measurements")]
@@ -183,6 +184,42 @@ where
                 device: self,
             }),
         }
+    }
+
+    /// Sends `command` without waiting its execution time, and on success
+    /// moves the driver to mode `N`.
+    ///
+    /// For the two single shot starts, which hand the wait back to the
+    /// caller instead of blocking for it.
+    #[allow(clippy::type_complexity)]
+    fn transition_without_waiting<N: Mode>(
+        mut self,
+        command: Command,
+    ) -> Result<Scd4x<I2C, D, V, N>, ModeChangeError<I2C::Error, Self>> {
+        let address = self.address;
+        match self.i2c.write(address, &command.code().to_be_bytes()) {
+            Ok(()) => Ok(self.convert()),
+            Err(error) => Err(ModeChangeError {
+                error: Error::I2c(error),
+                device: self,
+            }),
+        }
+    }
+
+    /// Sends `command` and waits its execution time, discarding whatever the
+    /// bus made of it.
+    ///
+    /// For the commands whose failure carries no information: `wake_up`,
+    /// which the sensor does not acknowledge, and the stop that opens
+    /// [`recover`](Self::recover), which a sensor that was already idle has
+    /// no reason to answer. The wait happens either way, because a sensor
+    /// that did act on the command needs it and one that did not is no worse
+    /// off for it.
+    fn write_command_best_effort(&mut self, command: Command) {
+        let address = self.address;
+        let _ = self.i2c.write(address, &command.code().to_be_bytes());
+        let micros = wait_micros(command.execution_time());
+        self.delay.delay_us(micros);
     }
 
     /// Sends `command`, waits its execution time and reads a single word,
@@ -319,22 +356,24 @@ where
         self.write_command_with_args(Command::SetTemperatureOffset, &[offset.ticks()])
     }
 
-    /// Read the configured sensor altitude, in metres above sea level.
-    pub fn sensor_altitude(&mut self) -> Result<u16, Error<I2C::Error>> {
+    /// Read the configured sensor altitude.
+    pub fn sensor_altitude(&mut self) -> Result<SensorAltitude, Error<I2C::Error>> {
         let buffer = self.read_word(Command::GetSensorAltitude)?;
-        Ok(u16::from_be_bytes([buffer[0], buffer[1]]))
+        Ok(SensorAltitude::from_words(&buffer))
     }
 
-    /// Set the sensor altitude used to compensate the CO2 output, in metres
-    /// above sea level.
+    /// Set the sensor altitude used to compensate the CO2 output.
     ///
-    /// The datasheet's valid range is 0 to 3'000 m and the default is 0; it
-    /// is typically set once, at installation, and needs
+    /// Typically set once, at installation; needs
     /// [`persist_settings`](Self::persist_settings) to survive a power
     /// cycle. A value passed to
-    /// [`set_ambient_pressure`](Self::set_ambient_pressure) overrides this.
-    pub fn set_sensor_altitude(&mut self, metres: u16) -> Result<(), Error<I2C::Error>> {
-        self.write_command_with_args(Command::SetSensorAltitude, &[metres])
+    /// [`set_ambient_pressure`](Self::set_ambient_pressure) overrides it.
+    /// See [`SensorAltitude`] for the range the datasheet specifies.
+    pub fn set_sensor_altitude(
+        &mut self,
+        altitude: SensorAltitude,
+    ) -> Result<(), Error<I2C::Error>> {
+        self.write_command_with_args(Command::SetSensorAltitude, &[altitude.metres()])
     }
 
     /// Recalibrate the CO2 output against an externally obtained reference
@@ -464,7 +503,62 @@ where
     /// Requires the sensor to be idle, which the type system has already
     /// established. If this does not bring it back to a working state, the
     /// datasheet says to power-cycle it instead.
+    ///
+    /// Use [`recover`](Self::recover) rather than this if the sensor might
+    /// *not* be idle: the datasheet requires a stop before a reinit, and a
+    /// sensor that kept measuring across an MCU-only reset will ignore this.
     pub fn reinit(&mut self) -> Result<(), Error<I2C::Error>> {
+        self.write_command(Command::Reinit)
+    }
+
+    /// Bring a sensor in an unknown state back to idle, so that the driver's
+    /// [`Idle`] really is the sensor's.
+    ///
+    /// A driver is created idle because that is where a sensor is after
+    /// power-up, but only the sensor's own supply decides that. After a
+    /// watchdog reset, a debugger attach or any other restart the MCU takes
+    /// without the sensor, it may still be in a periodic measurement or
+    /// asleep — and in neither state will it answer the configuration
+    /// commands the driver is about to offer. There is no way to ask it which
+    /// it is, so this walks it back from all of them, in the order the
+    /// datasheet requires:
+    ///
+    /// 1. `wake_up`, on a variant that can sleep, since a sleeping sensor
+    ///    answers nothing else. The sensor does not acknowledge it.
+    /// 2. `stop_periodic_measurement`, then the 500 ms the sensor needs
+    ///    before it will answer anything.
+    /// 3. `reinit`, which reloads the stored settings.
+    ///
+    /// Only the last of those is reported: the first two are expected to go
+    /// unanswered by a sensor that was already idle, so their failure says
+    /// nothing. If `reinit` fails the sensor is not reachable at all, and the
+    /// datasheet's next step is a power cycle. Reading the
+    /// [`serial_number`](Self::serial_number) afterwards confirms it is
+    /// answering.
+    ///
+    /// Takes a little over 500 ms, so this belongs in start-up rather than on
+    /// the path of every measurement. Nothing in the crate calls it for you.
+    ///
+    /// ```rust,no_run
+    /// # use sensirion_scd4x::blocking::Scd41Driver;
+    /// # use embedded_hal_mock::eh1::{delay::NoopDelay, i2c};
+    /// let mut sensor = Scd41Driver::new(i2c::Mock::new(&[]), NoopDelay::new());
+    /// sensor.recover()?;
+    /// let serial = sensor.serial_number()?;
+    /// # Ok::<(), sensirion_scd4x::Error<embedded_hal::i2c::ErrorKind>>(())
+    /// ```
+    pub fn recover(&mut self) -> Result<(), Error<I2C::Error>> {
+        // A sleeping sensor ignores everything else, so this has to come
+        // first. Not sent to an SCD40, which has no sleep state and no
+        // `wake_up` command to misinterpret.
+        if V::HAS_SINGLE_SHOT_MODE {
+            self.write_command_best_effort(Command::WakeUp);
+        }
+
+        // Harmless if the sensor was idle, necessary if it was not, and
+        // required by the datasheet before the reinit either way.
+        self.write_command_best_effort(Command::StopPeriodicMeasurement);
+
         self.write_command(Command::Reinit)
     }
 
@@ -490,7 +584,18 @@ where
     ///
     /// Blocks for the 5 s the measurement takes and then reads the result, so
     /// there is nothing to poll. Sampling faster than once every 5 s is not
-    /// possible; averaging several readings in a row reduces noise.
+    /// possible; averaging several readings in a row reduces noise. Use
+    /// [`singleshot_measurement_start`](Self::singleshot_measurement_start)
+    /// instead to get those 5 s back for something else.
+    ///
+    /// # Discard the first measurement after power-up
+    ///
+    /// The sensor needs one single shot to stabilise, so Sensirion's low
+    /// power application note says to always throw away the CO2 figure of
+    /// the first one after a power cycle — including after a
+    /// [`wake_up`](Self::wake_up), which is the whole point of power-cycled
+    /// single shot operation. The driver cannot do this for you, because it
+    /// does not know when the supply came up.
     #[cfg(feature = "measurements")]
     #[cfg_attr(docsrs, doc(cfg(feature = "measurements")))]
     pub fn measure_singleshot(&mut self) -> Result<Measurement, Error<I2C::Error>> {
@@ -510,7 +615,9 @@ where
     ///
     /// Takes 50 ms rather than 5 s and draws far less current, because the
     /// photoacoustic measurement is what costs both.
-    /// [`co2`](RawMeasurement::co2) comes back as 0 ppm.
+    /// [`co2`](RawMeasurement::co2) comes back as 0 ppm, and the
+    /// stabilisation that makes the first CO2 reading after power-up worth
+    /// discarding does not apply to RH/T.
     #[cfg(feature = "measurements")]
     #[cfg_attr(docsrs, doc(cfg(feature = "measurements")))]
     pub fn measure_singleshot_rht_only(&mut self) -> Result<Measurement, Error<I2C::Error>> {
@@ -528,10 +635,74 @@ where
         self.read_raw_measurement()
     }
 
+    /// Trigger a single shot CO2, temperature and humidity measurement and
+    /// return straight away, moving the driver into [`SingleShot`] mode.
+    ///
+    /// Where [`measure_singleshot`](Self::measure_singleshot) blocks for the
+    /// 5 s the measurement takes, this hands those 5 s back: sleep the MCU,
+    /// do something else, or poll [`data_ready`](Self::data_ready). That
+    /// matters for exactly the battery-powered application the single shot
+    /// mode exists for, where 5 s of a busy-waiting MCU can cost more than
+    /// the measurement does.
+    ///
+    /// Wait at least
+    /// [`measurement_duration`](Self::measurement_duration) — or until
+    /// `data_ready` — then
+    /// [`singleshot_measurement_fetch`](Self::singleshot_measurement_fetch)
+    /// for the result and
+    /// [`singleshot_measurement_finish`](Self::singleshot_measurement_finish)
+    /// to get back to [`Idle`]. The first measurement after a power-up or
+    /// [`wake_up`](Self::wake_up) should be discarded; see
+    /// [`measure_singleshot`](Self::measure_singleshot).
+    ///
+    /// On failure the driver is returned, still idle, inside the error.
+    ///
+    /// ```rust,no_run
+    /// use embedded_hal::delay::DelayNs;
+    /// # use sensirion_scd4x::blocking::Scd41Driver;
+    /// # use embedded_hal_mock::eh1::{delay::NoopDelay, i2c};
+    /// let sensor = Scd41Driver::new(i2c::Mock::new(&[]), NoopDelay::new());
+    ///
+    /// let mut pending = sensor.singleshot_measurement_start().map_err(|e| e.error)?;
+    ///
+    /// // 5 s to spend as you like; a real application would sleep here.
+    /// let mut timer = NoopDelay::new();
+    /// timer.delay_ms(pending.measurement_duration().as_millis() as u32);
+    ///
+    /// let measurement = pending.singleshot_measurement_fetch()?;
+    /// let sensor = pending.singleshot_measurement_finish();
+    /// # Ok::<(), sensirion_scd4x::Error<embedded_hal::i2c::ErrorKind>>(())
+    /// ```
+    #[allow(clippy::type_complexity)]
+    pub fn singleshot_measurement_start(
+        self,
+    ) -> Result<Scd4x<I2C, D, V, SingleShot>, ModeChangeError<I2C::Error, Self>> {
+        self.transition_without_waiting(Command::MeasureSingleShot)
+    }
+
+    /// Trigger a single shot relative humidity and temperature measurement
+    /// and return straight away, moving the driver into
+    /// [`SingleShotRhtOnly`] mode.
+    ///
+    /// As
+    /// [`singleshot_measurement_start`](Self::singleshot_measurement_start),
+    /// but the measurement is finished after 50 ms rather than 5 s and
+    /// [`co2`](RawMeasurement::co2) comes back as 0 ppm.
+    ///
+    /// On failure the driver is returned, still idle, inside the error.
+    #[allow(clippy::type_complexity)]
+    pub fn singleshot_rht_only_measurement_start(
+        self,
+    ) -> Result<Scd4x<I2C, D, V, SingleShotRhtOnly>, ModeChangeError<I2C::Error, Self>> {
+        self.transition_without_waiting(Command::MeasureSingleShotRhtOnly)
+    }
+
     /// Put the sensor to sleep, moving the driver into [`Sleep`] mode.
     ///
     /// For power-cycled single shot operation. Note that ASC does not work
-    /// across a power down, in either this form or by cutting the supply.
+    /// across a power down, in either this form or by cutting the supply,
+    /// and that the first single shot after the following
+    /// [`wake_up`](Self::wake_up) should be discarded.
     /// On failure the driver is returned, still idle, inside the error.
     #[allow(clippy::type_complexity)]
     pub fn power_down(self) -> Result<Scd4x<I2C, D, V, Sleep>, ModeChangeError<I2C::Error, Self>> {
@@ -601,9 +772,16 @@ where
     ///
     /// Each measurement can be fetched once; the sensor empties its buffer on
     /// read-out and NACKs a read with nothing new to give, which surfaces as
-    /// [`Error::I2c`] with a `NoAcknowledge` kind. Poll no faster than
-    /// [`signal_update_interval`](Self::signal_update_interval), or check
-    /// [`data_ready`](Self::data_ready) first.
+    /// [`Error::I2c`]. Whether its
+    /// [`kind`](embedded_hal::i2c::Error::kind) is
+    /// [`NoAcknowledge`](embedded_hal::i2c::ErrorKind::NoAcknowledge) is up
+    /// to the HAL and not reliable across them — `linux-embedded-hal`, for
+    /// one, reports a NACK that arrives as `EREMOTEIO` as
+    /// [`Other`](embedded_hal::i2c::ErrorKind::Other) — so do not use the
+    /// kind to tell "not ready yet" from a real bus fault. Poll no faster
+    /// than [`signal_update_interval`](Self::signal_update_interval), or
+    /// check [`data_ready`](Self::data_ready) first, and there is nothing to
+    /// tell apart.
     #[cfg(feature = "measurements")]
     #[cfg_attr(docsrs, doc(cfg(feature = "measurements")))]
     pub fn periodic_measurement_fetch(&mut self) -> Result<Measurement, Error<I2C::Error>> {
@@ -632,6 +810,60 @@ where
     }
 }
 
+/// A single shot measurement that has been triggered and not yet read.
+impl<I2C, D, V, M> Scd4x<I2C, D, V, M>
+where
+    I2C: embedded_hal::i2c::I2c,
+    D: embedded_hal::delay::DelayNs,
+    V: SingleShotVariant,
+    M: SingleShotMode,
+{
+    /// How long the triggered measurement takes: 5 s in [`SingleShot`],
+    /// 50 ms in [`SingleShotRhtOnly`].
+    ///
+    /// Nothing has waited this out — that is the point of the split — so wait
+    /// at least this long, or until [`data_ready`](Self::data_ready), before
+    /// fetching.
+    pub const fn measurement_duration(&self) -> core::time::Duration {
+        M::MEASUREMENT_DURATION
+    }
+
+    /// Fetch the triggered measurement.
+    ///
+    /// The sensor NACKs a read with nothing to give, so fetching before the
+    /// measurement has finished surfaces as [`Error::I2c`] — see
+    /// [`periodic_measurement_fetch`](Self::periodic_measurement_fetch) for
+    /// the caveat about which kind. The driver is left in the same mode
+    /// either way, so a fetch that came too early can simply be retried.
+    #[cfg(feature = "measurements")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "measurements")))]
+    pub fn singleshot_measurement_fetch(&mut self) -> Result<Measurement, Error<I2C::Error>> {
+        self.singleshot_measurement_fetch_raw()
+            .map(Measurement::from)
+    }
+
+    /// Fetch the triggered measurement as raw sensor words.
+    ///
+    /// See
+    /// [`singleshot_measurement_fetch`](Self::singleshot_measurement_fetch).
+    pub fn singleshot_measurement_fetch_raw(
+        &mut self,
+    ) -> Result<RawMeasurement, Error<I2C::Error>> {
+        self.read_raw_measurement()
+    }
+
+    /// Return the driver to [`Idle`], where the configuration commands live.
+    ///
+    /// Sends nothing and cannot fail: the sensor was never in a mode of its
+    /// own here, only in the middle of a measurement it has by now finished.
+    /// Leaving a result unfetched is allowed — it stays in the sensor's
+    /// buffer until something reads it or the next measurement replaces it —
+    /// but there is no reason to.
+    pub fn singleshot_measurement_finish(self) -> Scd4x<I2C, D, V, Idle> {
+        self.convert()
+    }
+}
+
 impl<I2C, D, V> Scd4x<I2C, D, V, Sleep>
 where
     I2C: embedded_hal::i2c::I2c,
@@ -640,29 +872,26 @@ where
 {
     /// Wake the sensor from sleep, returning the driver to [`Idle`].
     ///
-    /// The sensor does not acknowledge this command, so a NACK is the
-    /// expected answer rather than a failure and is not reported as one; any
-    /// other bus error is. Because a NACK cannot be told apart from an
-    /// absent sensor, the datasheet suggests confirming the sensor is awake
-    /// by reading its [`serial_number`](Scd4x::serial_number).
-    #[allow(clippy::type_complexity)]
-    pub fn wake_up(mut self) -> Result<Scd4x<I2C, D, V, Idle>, ModeChangeError<I2C::Error, Self>> {
-        let address = self.address;
-        let code = Command::WakeUp.code().to_be_bytes();
-
-        match self.i2c.write(address, &code) {
-            Ok(()) => {}
-            Err(error) if is_nack(&error) => {}
-            Err(error) => {
-                return Err(ModeChangeError {
-                    error: Error::I2c(error),
-                    device: self,
-                })
-            }
-        }
-
-        self.delay.delay_us(WAKE_UP_TIME_US);
-        Ok(self.convert())
+    /// Returns no [`Result`], because there is no outcome to report. The
+    /// datasheet states that the SCD4x does not acknowledge this one
+    /// command, so the bus has nothing to say about it either way, and what
+    /// a given HAL makes of the missing acknowledgement is not something a
+    /// driver can read anything into: `embedded-hal` asks for
+    /// [`ErrorKind::NoAcknowledge`](embedded_hal::i2c::ErrorKind::NoAcknowledge),
+    /// but a NACK arrives as, for instance, `EREMOTEIO` on Linux, which
+    /// `linux-embedded-hal` maps to
+    /// [`ErrorKind::Other`](embedded_hal::i2c::ErrorKind::Other). Reporting
+    /// that as a failed wake-up would make the only way out of [`Sleep`]
+    /// look broken on a working sensor. Sensirion's own driver likewise
+    /// ignores the result.
+    ///
+    /// So confirm the sensor is awake the way the datasheet suggests, by
+    /// reading its [`serial_number`](Scd4x::serial_number) — and discard the
+    /// first single shot afterwards, per
+    /// [`measure_singleshot`](Scd4x::measure_singleshot).
+    pub fn wake_up(mut self) -> Scd4x<I2C, D, V, Idle> {
+        self.write_command_best_effort(Command::WakeUp);
+        self.convert()
     }
 }
 
@@ -860,8 +1089,10 @@ mod tests {
             ],
             &[wait_ms(1), wait_ms(1)],
             |mut device| {
-                device.set_sensor_altitude(1_950).unwrap();
-                assert_eq!(device.sensor_altitude().unwrap(), 1_100);
+                device
+                    .set_sensor_altitude(SensorAltitude::from_metres(1_950).unwrap())
+                    .unwrap();
+                assert_eq!(device.sensor_altitude().unwrap().metres(), 1_100);
             },
         );
     }
@@ -879,7 +1110,7 @@ mod tests {
             &[wait_ms(1), wait_ms(1)],
             |mut device| {
                 device
-                    .set_ambient_pressure(AmbientPressure::from_pascals(98_700))
+                    .set_ambient_pressure(AmbientPressure::from_pascals(98_700).unwrap())
                     .unwrap();
                 assert_eq!(device.ambient_pressure().unwrap().as_pascals(), 98_700);
             },
@@ -1204,7 +1435,7 @@ mod tests {
 
         let device: Scd4x<_, _, Scd41, Idle> = Scd4x::new(&mut i2c, &mut delay);
         let device = device.power_down().unwrap();
-        let mut device = device.wake_up().unwrap();
+        let mut device = device.wake_up();
         // The datasheet's way of confirming the sensor really woke up.
         assert_eq!(device.serial_number().unwrap(), 0x0000_1234_5678);
 
@@ -1214,55 +1445,198 @@ mod tests {
     }
 
     #[test]
-    fn test_wake_up_accepts_an_acknowledged_write() {
-        // Nothing says the sensor must NACK, only that it may; an ACK is just
-        // as good and must not be mistaken for a problem.
-        let mut i2c = I2cMock::new(&[write(Command::WakeUp, &[])]);
-        let mut delay = CheckedDelay::new(&[wait_ms(30)]);
+    fn test_wake_up_ignores_whatever_the_bus_makes_of_it() {
+        // The sensor does not acknowledge wake_up, and HALs disagree on what
+        // the missing acknowledgement looks like: a NACK kind on some, a bus
+        // error on others. None of it is reportable, so none of it is
+        // reported — and the wait happens regardless, because the sensor may
+        // well have acted on the command.
+        for error in [
+            None,
+            Some(nack()),
+            Some(ErrorKind::Bus),
+            Some(ErrorKind::Other),
+        ] {
+            let mut transaction = write(Command::WakeUp, &[]);
+            if let Some(error) = error {
+                transaction = transaction.with_error(error);
+            }
+            let mut i2c = I2cMock::new(&[transaction]);
+            let mut delay = CheckedDelay::new(&[wait_ms(30)]);
 
-        let device: Scd4x<&mut I2cMock, &mut CheckedDelay, Scd41, Sleep> = Scd4x {
-            i2c: &mut i2c,
-            address: I2C_ADDRESS,
-            delay: &mut delay,
-            variant: PhantomData,
-            mode: PhantomData,
-        };
-        let device = device.wake_up().unwrap();
+            let device: Scd4x<&mut I2cMock, &mut CheckedDelay, Scd41, Sleep> = Scd4x {
+                i2c: &mut i2c,
+                address: I2C_ADDRESS,
+                delay: &mut delay,
+                variant: PhantomData,
+                mode: PhantomData,
+            };
+            let device = device.wake_up();
 
-        let (i2c, delay) = device.release();
-        i2c.done();
-        delay.done();
+            let (i2c, delay) = device.release();
+            i2c.done();
+            delay.done();
+        }
     }
 
     #[test]
-    fn test_wake_up_reports_errors_other_than_a_nack() {
-        let mut i2c = I2cMock::new(&[write(Command::WakeUp, &[]).with_error(ErrorKind::Bus)]);
-        // The write failed for a real reason, so no wait.
-        let mut delay = CheckedDelay::new(&[]);
-
-        let device: Scd4x<&mut I2cMock, &mut CheckedDelay, Scd41, Sleep> = Scd4x {
-            i2c: &mut i2c,
-            address: I2C_ADDRESS,
-            delay: &mut delay,
-            variant: PhantomData,
-            mode: PhantomData,
-        };
-        let error = device.wake_up().unwrap_err();
-        assert_matches!(error.error, Error::I2c(ErrorKind::Bus));
-
-        let (_error, device) = error.into_parts();
-        let (i2c, delay) = device.release();
-        i2c.done();
-        delay.done();
+    fn test_recover_walks_the_sensor_back_from_every_state() {
+        // Wake it in case it is asleep, stop any measurement, then reinit —
+        // in that order, because a sleeping sensor answers nothing and the
+        // datasheet requires the stop before the reinit.
+        run::<Scd41, _>(
+            &[
+                write(Command::WakeUp, &[]),
+                write(Command::StopPeriodicMeasurement, &[]),
+                write(Command::Reinit, &[]),
+            ],
+            &[wait_ms(30), wait_ms(500), wait_ms(30)],
+            |mut device| device.recover().unwrap(),
+        );
     }
 
     #[test]
-    fn test_wake_up_time_matches_the_command_execution_time() {
-        // `wake_up` cannot let sensirion-core time its wait, so the constant
-        // it uses instead has to stay in step with the command table.
-        assert_eq!(
-            u128::from(WAKE_UP_TIME_US) * 1_000,
-            Command::WakeUp.execution_time().as_nanos()
+    fn test_recover_does_not_send_wake_up_to_an_scd40() {
+        // The SCD40 has no sleep state, so there is nothing to wake and no
+        // `wake_up` command it would understand.
+        run::<Scd40, _>(
+            &[
+                write(Command::StopPeriodicMeasurement, &[]),
+                write(Command::Reinit, &[]),
+            ],
+            &[wait_ms(500), wait_ms(30)],
+            |mut device| device.recover().unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_recover_ignores_the_commands_whose_failure_says_nothing() {
+        // A sensor that was already idle has no reason to answer either of
+        // the first two, and the waits still have to happen.
+        run::<Scd41, _>(
+            &[
+                write(Command::WakeUp, &[]).with_error(nack()),
+                write(Command::StopPeriodicMeasurement, &[]).with_error(nack()),
+                write(Command::Reinit, &[]),
+            ],
+            &[wait_ms(30), wait_ms(500), wait_ms(30)],
+            |mut device| device.recover().unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_recover_reports_a_failed_reinit() {
+        // The one command in the sequence that a working sensor must answer.
+        run::<Scd41, _>(
+            &[
+                write(Command::WakeUp, &[]),
+                write(Command::StopPeriodicMeasurement, &[]),
+                write(Command::Reinit, &[]).with_error(nack()),
+            ],
+            &[wait_ms(30), wait_ms(500)],
+            |mut device| {
+                assert_matches!(
+                    device.recover(),
+                    Err(Error::I2c(ErrorKind::NoAcknowledge(_)))
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn test_singleshot_measurement_start_does_not_wait_for_the_measurement() {
+        // The whole point of the split: the 5 s belongs to the caller, so the
+        // only delay here is the 1 ms the read-out costs.
+        run::<Scd41, _>(
+            &[
+                write(Command::MeasureSingleShot, &[]),
+                write(Command::ReadMeasurement, &[]),
+                Transaction::read(I2C_ADDRESS, EXAMPLE_MEASUREMENT.into()),
+            ],
+            &[wait_ms(1)],
+            |device| {
+                let mut pending = device.singleshot_measurement_start().unwrap();
+                assert_eq!(
+                    pending.measurement_duration(),
+                    core::time::Duration::from_secs(5)
+                );
+                assert_eq!(
+                    pending.singleshot_measurement_fetch_raw().unwrap(),
+                    EXAMPLE_MEASUREMENT
+                );
+                // Costs nothing and sends nothing.
+                let _idle = pending.singleshot_measurement_finish();
+            },
+        );
+    }
+
+    #[test]
+    fn test_singleshot_rht_only_measurement_start_reports_the_shorter_duration() {
+        run::<Scd43, _>(
+            &[write(Command::MeasureSingleShotRhtOnly, &[])],
+            &[],
+            |device| {
+                let pending = device.singleshot_rht_only_measurement_start().unwrap();
+                assert_eq!(
+                    pending.measurement_duration(),
+                    core::time::Duration::from_millis(50)
+                );
+                let _idle = pending.singleshot_measurement_finish();
+            },
+        );
+    }
+
+    #[test]
+    fn test_a_pending_singleshot_can_be_polled_and_retried() {
+        // Everything the datasheet allows alongside a measurement is
+        // reachable while one is pending, and a fetch that came too early
+        // leaves the driver where it was so it can simply be tried again.
+        run::<Scd41, _>(
+            &[
+                write(Command::MeasureSingleShot, &[]),
+                write(Command::GetDataReadyStatus, &[]),
+                read(&[0x8000]),
+                write(Command::ReadMeasurement, &[]),
+                Transaction::read(I2C_ADDRESS, vec![0; 9]).with_error(nack()),
+                write(Command::GetDataReadyStatus, &[]),
+                read(&[0x8001]),
+                write(Command::ReadMeasurement, &[]),
+                Transaction::read(I2C_ADDRESS, EXAMPLE_MEASUREMENT.into()),
+            ],
+            &[wait_ms(1), wait_ms(1), wait_ms(1), wait_ms(1)],
+            |device| {
+                let mut pending = device.singleshot_measurement_start().unwrap();
+                assert!(!pending.data_ready().unwrap());
+                assert_matches!(
+                    pending.singleshot_measurement_fetch_raw(),
+                    Err(Error::I2c(ErrorKind::NoAcknowledge(_)))
+                );
+                assert!(pending.data_ready().unwrap());
+                assert_eq!(
+                    pending.singleshot_measurement_fetch_raw().unwrap(),
+                    EXAMPLE_MEASUREMENT
+                );
+                let _idle = pending.singleshot_measurement_finish();
+            },
+        );
+    }
+
+    #[test]
+    fn test_failed_singleshot_start_hands_the_driver_back_idle() {
+        run::<Scd41, _>(
+            &[
+                write(Command::MeasureSingleShot, &[]).with_error(nack()),
+                write(Command::GetSerialNumber, &[]),
+                read(&[0xf896, 0x9f07, 0x3bbe]),
+            ],
+            &[wait_ms(1)],
+            |device| {
+                let error = device.singleshot_measurement_start().unwrap_err();
+                assert_matches!(error.error, Error::I2c(ErrorKind::NoAcknowledge(_)));
+                // Still idle, so an idle-only command is still callable.
+                let (_error, mut device) = error.into_parts();
+                device.serial_number().unwrap();
+            },
         );
     }
 

@@ -24,12 +24,20 @@ pub fn temperature_offset() -> TemperatureOffset {
 /// The ambient pressure the examples configure, from the datasheet's own
 /// example: 98'700 Pa.
 pub fn ambient_pressure() -> AmbientPressure {
-    AmbientPressure::from_pascals(98_700)
+    AmbientPressure::from_pascals(98_700).expect("in the datasheet's own range")
 }
 
 /// The bus traffic the driver is expected to produce, in order.
 pub fn expectations() -> Vec<Transaction> {
     let mut transactions = vec![
+        // `recover` first, so the driver's idea of "idle" is the sensor's:
+        // wake it in case it was asleep, stop any measurement it was still
+        // running, then reload its settings. A sensor that was already idle
+        // answers the first two with a NACK, which the driver expects; the
+        // mock ACKs them, which it is equally happy with.
+        Transaction::write(I2C_ADDRESS, command(0x36f6, &[])),
+        Transaction::write(I2C_ADDRESS, command(0x3f86, &[])),
+        Transaction::write(I2C_ADDRESS, command(0x3646, &[])),
         // Serial number: three words, the datasheet's example value.
         Transaction::write(I2C_ADDRESS, command(0x3682, &[])),
         Transaction::read(I2C_ADDRESS, words(&[0xf896, 0x9f07, 0x3bbe])),
