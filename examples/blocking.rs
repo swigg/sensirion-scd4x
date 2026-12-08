@@ -26,6 +26,12 @@ fn main() {
 
     // ---- everything below is what you write on real hardware ------------
 
+    // Not every application needs this, but one whose MCU can restart
+    // without its sensor does: after a watchdog reset the sensor may still be
+    // measuring or asleep, and the driver has no way to tell. This walks it
+    // back to idle and reports whether it is answering at all.
+    sensor.recover().unwrap();
+
     println!("serial number: {:#014x}", sensor.serial_number().unwrap());
     println!("sensor variant: {}", sensor.sensor_variant().unwrap());
 

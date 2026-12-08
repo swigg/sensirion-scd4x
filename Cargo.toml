@@ -50,7 +50,10 @@ default = ["measurements"]
 measurements = ["dep:measurements"]
 
 # Bus tracing from sensirion-core. This crate logs nothing of its own, so the
-# feature only forwards.
+# feature only forwards. The commands the driver puts on the bus itself rather
+# than through core are not traced: `wake_up`, the wake and stop that open
+# `recover`, and the two single shot starts, none of which can go through
+# core's "send, then wait the execution time" shape.
 log = ["sensirion-core/log"]
 
 embedded-hal-async = [
