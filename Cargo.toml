@@ -1,0 +1,78 @@
+[package]
+name = "sensirion-scd4x"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+authors = ["Dustin Sweigart <dustin@swigg.net>"]
+description = "Platform-agnostic no_std Rust driver for the Sensirion SCD40, SCD41 and SCD43 CO2 sensors"
+license = "MIT"
+keywords = ["sensirion", "sensor", "co2", "scd4x", "scd41"]
+categories = ["embedded", "hardware-support", "no-std"]
+repository = "https://github.com/swigg/sensirion-scd4x"
+include = [
+    "/src/**/*.rs",
+    "/examples/**/*.rs",
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE.txt",
+]
+readme = "README.md"
+
+[dependencies]
+embedded-hal = "1.0.0"
+embedded-hal-async = { version = "1.0.0", optional = true }
+measurements = { version = "0.11.0", optional = true }
+sensirion-core = "0.2.0"
+
+[dev-dependencies]
+assert_matches = "1.5.0"
+ctor = "0.4.0"
+# Only the `eh1` mocks are used. The default set adds `eh0` (embedded-hal
+# 0.2) and `embedded-time`, which drag in void/nb 0.1 and the unmaintained
+# num 0.3 tree for nothing.
+embedded-hal-mock = { version = "0.11.1", default-features = false, features = ["eh1"] }
+env_logger = "0.11.6"
+futures = { version = "0.3.31", default-features = false, features = ["executor"] }
+# Used by the tests and examples to build the CRC byte the sensor appends to
+# every word. The driver itself gets CRC handling from sensirion-core.
+sensirion-i2c = "0.4.0"
+
+[features]
+default = ["measurements"]
+
+# Floating-point constructors and accessors built on the `measurements` crate:
+# `Measurement`, and the `°C`/`Pa`/`m` entry points on the configuration
+# types. Turning this off drops `measurements` and the `libm` it pulls in; the
+# integer entry points (`RawMeasurement`, `TemperatureOffset::from_milli_celsius`,
+# `AmbientPressure::from_pascals`, …) remain, so a target without an FPU need
+# not pay for one.
+measurements = ["dep:measurements"]
+
+# Bus tracing from sensirion-core. This crate logs nothing of its own, so the
+# feature only forwards.
+log = ["sensirion-core/log"]
+
+embedded-hal-async = [
+    "dep:embedded-hal-async",
+    "embedded-hal-mock/embedded-hal-async",
+    "sensirion-core/embedded-hal-async",
+]
+
+# Without this docs.rs builds the default feature set and the `asynchronous`
+# module never appears. `--cfg docsrs` turns on the `doc_cfg` gate in lib.rs so
+# feature-gated items carry an "Available on crate feature ..." badge.
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+# Both examples print physical units, so they need `measurements`. It is a
+# default feature, so `cargo run --example blocking` still just works; this
+# only keeps `--no-default-features` builds from trying to compile them.
+[[example]]
+name = "blocking"
+required-features = ["measurements"]
+
+[[example]]
+name = "asynchronous"
+required-features = ["embedded-hal-async", "measurements"]

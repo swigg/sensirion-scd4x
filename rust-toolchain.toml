@@ -1,0 +1,9 @@
+# rustup reads this file and selects the toolchain automatically
+# inside the repo.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy", "rust-analyzer", "rust-src"]
+# CI proves the crate still builds for a bare-metal no_std target; see
+# .github/workflows/rust_ci.yaml. `stable` matches the toolchain that workflow
+# installs, so the pin does not drag a second toolchain into CI.
+targets = ["thumbv7em-none-eabihf"]

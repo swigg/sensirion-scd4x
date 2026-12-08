@@ -1,0 +1,7 @@
+/target
+
+# direnv `use flake` cache
+.direnv/
+
+# `nix build` result symlink
+/result

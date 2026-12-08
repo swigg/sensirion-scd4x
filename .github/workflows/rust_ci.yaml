@@ -1,0 +1,147 @@
+name: Continuous Integration
+
+on:
+  # Restricted to the trunk: `pull_request` already covers topic branches, and
+  # without this every push to a branch with an open PR runs the matrix twice.
+  push:
+    branches:
+      - develop
+    paths-ignore:
+      - "**/.gitignore"
+      - "**/LICENSE.txt"
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-checks:
+    name: Rust Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+          targets: thumbv7em-none-eabihf
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (default features)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Clippy (all features)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      # `measurements` is a default feature, so neither of the runs above
+      # compiles the code that is gated on its absence.
+      - name: Clippy (no default features)
+        run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+
+      - name: Test (default features)
+        run: cargo test --locked --workspace
+
+      - name: Test (all features)
+        run: cargo test --locked --workspace --all-features
+
+      # The `measurements`-free build has its own integer conversion paths and
+      # its own tests; the doctests need the feature, so only the lib tests
+      # run here.
+      - name: Test (no default features)
+        run: cargo test --locked --workspace --no-default-features --lib
+
+      # The examples assert the exact bus traffic they expect, so running
+      # them catches a command code or argument order drifting.
+      - name: Run the examples
+        run: |
+          cargo run --locked --example blocking
+          cargo run --locked --example asynchronous --features embedded-hal-async
+
+      - name: Docs
+        run: cargo doc --locked --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: Build for no_std target
+        run: cargo build --locked --target thumbv7em-none-eabihf --all-features
+
+      - name: Build for no_std target (no default features)
+        run: cargo build --locked --target thumbv7em-none-eabihf --no-default-features
+
+  msrv:
+    name: MSRV (1.85)
+    runs-on: ubuntu-latest
+    # rust-toolchain.toml pins `stable`, which would otherwise override the
+    # toolchain installed below; RUSTUP_TOOLCHAIN takes precedence over the file.
+    env:
+      RUSTUP_TOOLCHAIN: "1.85.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85.0"
+
+      # Keep `rust-version` honest. 1.85 comes from the async tests here and in
+      # sensirion-core, which use `async` closures and `AsyncFnOnce`; those are
+      # gated before `#[cfg(test)]` is stripped, so a downstream on an older
+      # compiler would not build.
+      - name: Check at the declared MSRV
+        run: cargo check --locked --workspace --all-targets --all-features
+
+  supply-chain:
+    name: Supply chain
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      # All features, so the async and `measurements` dependencies are in the
+      # graph too. Policy lives in deny.toml.
+      - name: Check advisories, licenses, bans and sources
+        run: cargo deny --all-features check
+
+  semver:
+    name: SemVer
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # cargo-semver-checks diffs the working tree against the newest version
+      # on crates.io, so it has no baseline until the first release is up.
+      - name: Look for a published baseline
+        id: baseline
+        run: |
+          if curl -sfS -o /dev/null \
+               -H 'User-Agent: sensirion-scd4x-ci' \
+               "https://crates.io/api/v1/crates/sensirion-scd4x"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Not published yet; nothing to diff against."
+          fi
+
+      - name: Check for unintended API breaks
+        if: steps.baseline.outputs.exists == 'true'
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          feature-group: all-features

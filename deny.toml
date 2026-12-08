@@ -1,0 +1,28 @@
+# Supply-chain policy enforced by .github/workflows/rust_ci.yaml, and
+# runnable locally with `cargo deny check` inside the flake's dev shell.
+
+[advisories]
+# A yanked release is as much a reason to move as an advisory is.
+yanked = "deny"
+
+[licenses]
+# Everything this crate depends on is permissive. A copyleft or unknown
+# license showing up is a decision to make deliberately, not to inherit from a
+# dependency bump.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "MIT",
+]
+
+[bans]
+# Duplicate versions are a nuisance for a no_std build's code size rather than
+# a correctness problem, so they are worth seeing but not worth failing on.
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+# Everything comes from crates.io, sensirion-core included, so no git source
+# needs allowing.
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    # This repository is mirrored to a Gitea instance whose Actions runner also
+    # picks up .github/workflows, so pushing the tag to both remotes would try
+    # the upload twice. Publish only from GitHub, which is where the registry
+    # token lives; flip this to the Gitea URL to move the release there.
+    if: github.server_url == 'https://github.com'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      # A tag that disagrees with the manifest would publish the wrong version
+      # under the right name, and crates.io releases cannot be replaced.
+      - name: Check the tag matches Cargo.toml
+        run: |
+          manifest="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "sensirion-scd4x") | .version')"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$manifest" != "$tag" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $manifest"
+            exit 1
+          fi
+          echo "Publishing sensirion-scd4x $manifest"
+
+      - name: Test
+        run: cargo test --locked --workspace --all-features
+
+      - name: Publish
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
