@@ -27,7 +27,7 @@ sensirion-core = "0.2.0"
 
 [dev-dependencies]
 assert_matches = "1.5.0"
-ctor = "0.4.0"
+ctor = "1.0.14"
 # Only the `eh1` mocks are used. The default set adds `eh0` (embedded-hal
 # 0.2) and `embedded-time`, which drag in void/nb 0.1 and the unmaintained
 # num 0.3 tree for nothing.

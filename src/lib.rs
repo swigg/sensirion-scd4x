@@ -911,7 +911,7 @@ mod tests {
     use ctor::ctor;
     use env_logger::{Builder, Env};
 
-    #[ctor]
+    #[ctor(unsafe)]
     fn init_logger() {
         let _ = Builder::from_env(Env::default()).try_init();
     }
